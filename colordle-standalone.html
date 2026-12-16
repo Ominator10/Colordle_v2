@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><script type='text/javascript' nonce="rcS9bztbdzW5fggmi2BzxA";>
+const lsijVersion = 1;
+
+
+
+class Flags {
+	constructor(url, terms) {
+		this.url = url;
+		this.matched = {};
+
+		this.terms = [];
+		terms.forEach((term) => {
+			let s = term.replace(/[\]{}?^$().*\\+|[]/g, '\\$&');
+			s = s.replace(/\\\*/g, '.*');
+			s = s.replace(/\\\?/g, '.');
+			let regex = new RegExp('\\b' + s + '\\b', 'gi');
+
+			this.terms.push({term: term, regex: regex});
+		});
+	}
+
+	report(flags) {
+		if (!flags.length) {
+			return;
+		}
+		console.debug('[LS Filter] sending -> ', flags);
+
+		const xhr = new XMLHttpRequest();
+		xhr.open('POST', document.location.origin + '/089f7b8b4a00cbac29eee49afecb8324b7be4deae3e30aa98d611b3d86c66810/log_flag', true);
+		xhr.send(JSON.stringify({
+			url: this.url.href,
+			flags: flags,
+			at_epoch_ms: Date.now()
+		}));
+	}
+
+	matchTerms(input) {
+		const matches = [];
+		this.terms.forEach((term) => {
+			if (this.matched[term.term]) {
+				return;
+			}
+
+			const hits = input.match(term.regex);
+			if (!hits || !hits.length) {
+				return;
+			}
+
+			this.matched[term.term] = hits.length;
+			matches.push([term.term, hits.length]);
+		});
+
+		return matches;
+	}
+
+	scanIntentValue(value) {
+		const matches = this.matchTerms(value);
+		const changes = [];
+
+		matches.forEach((match) => {
+			match[2] = true; // mark as user entered
+			changes.push(match);
+		});
+
+		if (changes.length) {
+			this.report(changes);
+		}
+	}
+
+	scanIntentValues(values) {
+		values.forEach((value) => {
+			this.scanIntentValue(value);
+		});
+	}
+
+	scanIntentEvent(event) {
+		switch (event.target.tagName.toLowerCase()) {
+		case 'input':
+			let type = event.target.type || 'text';
+			type = type.toLowerCase();
+
+			// Dont scan password fields
+			if (type === 'password') {
+				return;
+			}
+
+			this.scanIntentValue(event.target.value);
+			break;
+
+		case 'textarea':
+			this.scanIntentValue(event.target.value);
+			break;
+
+		}
+	}
+
+	scanIntent() {
+		if (typeof(gatherIntent) === 'function') {
+			const intent = gatherIntent();
+			if (intent.length) {
+				this.scanIntentValues(intent);
+			}
+		}
+	}
+
+	onChange(event) {
+		this.scanIntentEvent(event);
+	}
+
+	onKeyup(event) {
+		this.scanIntentEvent(event);
+	}
+
+	bindDOM() {
+		document.addEventListener('change', this.onChange.bind(this));
+		document.addEventListener('keyup', this.onKeyup.bind(this));
+		setInterval(() => {
+			this.scanIntent();
+		}, 1000);
+	}
+}
+
+function initFlagScanning() {
+	const xhr = new XMLHttpRequest();
+	xhr.open('POST', document.location.origin + '/089f7b8b4a00cbac29eee49afecb8324b7be4deae3e30aa98d611b3d86c66810/get_flags', false);
+	xhr.send(JSON.stringify({}));
+	
+	let terms = [];
+	if (xhr.status === 200) {
+		try {
+			terms = JSON.parse(xhr.responseText);
+		} catch (e) {
+			console.error('[LS Filter] failed to parse flagged terms:', e);
+		}
+	}
+
+	if (!terms.length) {
+		return;
+	}
+
+	console.debug('[LS Filter] init flag scanning');
+	const a = document.createElement('A');
+	a.href = window.location.href;
+	const flags = new Flags(a, terms);
+
+	
+	console.debug('[LS Filter] flagging intent');
+
+	if (typeof(initGatherIntent) === 'function') {
+		initGatherIntent();
+	}
+	flags.bindDOM();
+	
+};
+
+initFlagScanning();
+
+
+
+const blockImg = "/089f7b8b4a00cbac29eee49afecb8324b7be4deae3e30aa98d611b3d86c66810/blocked-image-search.png";
+
+let hardBlockPolicy;
+
+function scoreUrl(body, callback) {
+  const xhr = new XMLHttpRequest();
+  const checkUrl = document.location.origin + '/089f7b8b4a00cbac29eee49afecb8324b7be4deae3e30aa98d611b3d86c66810/log';
+  xhr.open('POST', checkUrl, true);
+  xhr.send(JSON.stringify(body));
+  xhr.onreadystatechange = function () {
+    if (xhr.readyState === 4) { // Request completed
+      if (this.status === 200 && xhr.responseText) {
+        try {
+          const score = JSON.parse(xhr.responseText);
+          if (callback) {
+            callback(score);
+          } else {
+            console.log('[LS Filter] score ->', score.allow);
+            if (score.redirect) {
+              window.location.href = score.redirect;
+              hardBlock();
+            }
+          }
+        } catch (err) {
+          console.error('[LS Filter] error parsing score response ->', err);
+          if (callback) {
+            callback({ allow: 'error', error: err.message });
+          }
+        }
+      } else {
+        // HTTP error or empty response
+        console.error('[LS Filter] score request failed ->', this.status, xhr.statusText);
+        if (callback) {
+          callback({ allow: 'error', error: `HTTP ${this.status}` });
+        }
+      }
+    }
+  };
+  
+  // Handle network errors
+  xhr.onerror = function() {
+    console.error('[LS Filter] score request network error');
+    if (callback) {
+      callback({ allow: 'error', error: 'network error' });
+    }
+  };
+  
+  // Handle timeout
+  xhr.ontimeout = function() {
+    console.error('[LS Filter] score request timeout');
+    if (callback) {
+      callback({ allow: 'error', error: 'timeout' });
+    }
+  };
+}
+
+function getHardBlockPolicy() {
+  if (typeof(trustedTypes) !== 'undefined' && !hardBlockPolicy) {
+    hardBlockPolicy = trustedTypes.createPolicy('hardBlock', {
+      createHTML: (string) => string
+    });
+  }
+  return hardBlockPolicy;
+}
+
+function hardBlock() {
+  pauseVideo();
+  const stopInt = setInterval(pauseVideo, 500);
+  setTimeout(() => {
+    const policy = getHardBlockPolicy();
+    if (policy) {
+      document.body.innerHTML = policy.createHTML(`<img src="${blockImg}" style="width: 100%; height: 100%">`);
+    } else {
+      document.body.innerHTML = `<img src="${blockImg}" style="width: 100%; height: 100%">`;
+    }
+    clearInterval(stopInt);
+  }, 3000)
+}
+
+function pauseVideo() {
+  const ea = document.getElementsByTagName('video');
+  if (ea.length == 0) { return; }
+  for (i in ea) {
+    if (typeof(ea[i].pause) !== 'function') { continue; }
+    console.debug('[LS Filter] paused ->', ea[i].paused);
+    if (!ea[i].paused) {
+      console.debug('[LS Filter] pause video');
+      ea[i].pause();
+    }
+    const e = ea[i].closest('ytd-channel-video-player-renderer');
+    if (e && e.style.display !== 'none') {
+      console.debug('[LS Filter] hide autoplay container');
+      e.style.display = 'none';
+    }
+  }
+}
+
+function onLoad() {
+  console.log('[LS Filter] loaded');
+  if (window.top === window.self) {
+    console.log('[LS Filter] top window: ' + window.location.href);
+    scoreUrl({ url: window.location.href }, false);
+  }
+}
+
+onLoad();
+
+</script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Colordle – Guess the Hidden Color</title>
+<meta name="claude:search" content="A Colordle-style color guessing game. A hidden color is shown as a big swatch and you type color names to guess it, each guess showing a percent match. Includes a Randomize button for a new color and a Hint button that reveals three hints and then the answer. Players can also send friends a color challenge link, and switch between seasonal, wood, fire, aquatic and pixel-art space themes. Similar to Wordle for colors.">
+<style>
+:root{--bg:#f3ede1;--panel:#fbf7ef;--line:#d8cbb4;--text:#3d3127;--muted:#7b6b58;--accent:#6b7f4e;color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:light){:root:not([data-theme="dark"]){--bg:#f3ede1;--panel:#fbf7ef;--line:#d8cbb4;--text:#3d3127;--muted:#7b6b58;--accent:#6b7f4e;color-scheme:light}}
+:root[data-theme="dark"]{--bg:#f3ede1;--panel:#fbf7ef;--line:#d8cbb4;--text:#3d3127;--muted:#7b6b58;--accent:#6b7f4e}
+:root[data-theme="light"]{--bg:#f3ede1;--panel:#fbf7ef;--line:#d8cbb4;--text:#3d3127;--muted:#7b6b58;--accent:#6b7f4e}
+:root[data-theme="spring"]{--bg:#f3fae8;--bgi:linear-gradient(160deg,#f3fae8,#fde8ef);--panel:#fffdfb;--line:#d3e4c0;--text:#34452b;--muted:#6a805b;--accent:#c2517c}
+:root[data-theme="summer"]{--bg:#fff4cc;--bgi:linear-gradient(170deg,#fff1b8,#bfe9f7);--panel:#fffdf5;--line:#f0d98a;--text:#3b3210;--muted:#7a6a2f;--accent:#c85f00}
+:root[data-theme="autumn"]{--bg:#f6e3cf;--bgi:linear-gradient(170deg,#f6e3cf,#e6b98a);--panel:#fdf3e6;--line:#dfb98c;--text:#4a2a14;--muted:#8a5a3a;--accent:#b4491b}
+:root[data-theme="winter"]{--bg:#eaf3fb;--bgi:linear-gradient(170deg,#f4f9fe,#cfe0f0);--panel:#fbfdff;--line:#bcd2e6;--text:#1f3350;--muted:#5a7391;--accent:#3f78b5}
+:root[data-theme="wood"]{--bg:#3b2616;--bgi:repeating-linear-gradient(90deg,#4a2f1b 0 14px,#40281a 14px 26px,#4d3320 26px 40px);--panel:#5a3a24;--line:#7a5236;--text:#f6e7cf;--muted:#d1b48f;--accent:#d9a066;--on:#2a1709;color-scheme:dark}
+:root[data-theme="fire"]{--bg:#1a0500;--bgi:radial-gradient(ellipse at 50% 120%,#ff6a00 0,#b82400 30%,#4a0a00 60%,#1a0500 85%);--panel:rgba(40,8,0,.88);--line:#a3300a;--text:#ffe9d0;--muted:#ffb27a;--accent:#ff8a2a;--on:#2a0a00;color-scheme:dark}
+:root[data-theme="aqua"]{--bg:#bdeaf5;--bgi:linear-gradient(180deg,#d9f6fb,#8fd8e6 50%,#4fb6cf);--panel:rgba(255,255,255,.9);--line:#9fd6e2;--text:#0b3a4d;--muted:#1d5b70;--accent:#0d7f9a}
+:root[data-theme="space"]{--bg:#05030f;--panel:rgba(14,10,38,.88);--line:#3b3f8f;--text:#e9ecff;--muted:#9aa4e8;--accent:#8f7bff;--on:#05030f;color-scheme:dark}
+*{box-sizing:border-box}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;min-height:100vh}
+header{text-align:center;padding:22px 16px 6px}
+h1{margin:0;font-size:2rem;letter-spacing:.5px}
+header p{margin:4px 0 0;color:var(--muted);font-size:.95rem}
+.wrap{max-width:860px;margin:0 auto;padding:12px 16px 40px;display:grid;grid-template-columns:1fr 170px;gap:16px;align-items:start}
+.main{min-width:0}
+.swatch{height:170px;border-radius:16px;border:1px solid var(--line);background:var(--panel);display:flex;align-items:center;justify-content:center;font-size:3.5rem;color:var(--muted);transition:background .3s}
+.swatch.pv{font-size:1.2rem;font-weight:700;text-align:center;padding:0 12px}
+.mem{display:flex;justify-content:space-between;align-items:center;gap:10px;color:var(--muted);font-size:.85rem;margin:0 2px 8px}
+.mem button{padding:4px 10px;font-size:.8rem;flex:none}
+.inputrow{position:relative;margin:16px 0 8px}
+input{width:100%;padding:14px 16px;font-size:1rem;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:12px;outline:none}
+input:focus{border-color:var(--accent)}
+.sug{position:absolute;left:0;right:0;top:100%;margin-top:4px;background:var(--panel);border:1px solid var(--line);border-radius:12px;max-height:240px;overflow:auto;z-index:5;display:none}
+.sug div{display:flex;gap:10px;align-items:center;padding:9px 14px;cursor:pointer}
+.sug div.on,.sug div:hover{background:var(--line)}
+.dot{width:18px;height:18px;border-radius:50%;border:1px solid var(--line);flex:none}
+.msg{min-height:22px;color:var(--muted);font-size:.9rem;margin:4px 2px 10px}
+.row{display:flex;align-items:center;gap:12px;padding:10px 14px;margin-bottom:8px;background:var(--panel);border:1px solid var(--line);border-radius:12px}
+.row .sw{width:34px;height:34px;border-radius:8px;border:1px solid var(--line);flex:none}
+.row .n{flex:1;font-weight:600}
+.row .p{font-variant-numeric:tabular-nums;font-weight:700}
+.row.win{border-color:var(--accent);border-width:2px}
+.side{display:flex;flex-direction:column;gap:10px;position:sticky;top:16px}
+button{font:inherit;font-weight:600;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--panel);color:var(--text);cursor:pointer}
+button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--on,#fff)}
+button:disabled{opacity:.5;cursor:default}
+.hints{margin:0 0 14px;padding:0;list-style:none}
+.hints li{display:flex;gap:10px;padding:10px 14px;margin-bottom:8px;background:var(--panel);border:1px solid var(--line);border-radius:12px}
+.hints b{display:inline-flex;width:22px;height:22px;flex:none;align-items:center;justify-content:center;border-radius:50%;background:var(--accent);color:var(--on,#fff);font-size:.8rem}
+.answer{padding:16px;margin-bottom:14px;background:var(--panel);border:1px solid var(--line);border-radius:12px;display:flex;gap:14px;align-items:center}
+.answer .big{width:56px;height:56px;border-radius:12px;border:1px solid var(--line);flex:none}
+.answer h3{margin:0;font-size:1.2rem}
+.answer p{margin:2px 0 0;color:var(--muted);font-size:.9rem}
+.chal{padding:16px;margin-bottom:14px;background:var(--panel);border:1px solid var(--line);border-radius:12px}
+.chal h3{margin:0 0 4px}.chal p{margin:0 0 12px;color:var(--muted);font-size:.9rem}
+.crow{display:flex;gap:10px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
+.crow>*{flex:none}.crow input[type=text]{flex:1;min-width:120px}
+input[type=color]{width:56px;height:46px;padding:3px}
+input[type=file]{padding:9px}
+.cprev{width:46px;height:46px;border-radius:10px;border:1px solid var(--line)}
+#cvs{max-width:100%;border-radius:10px;border:1px solid var(--line);cursor:crosshair;margin-bottom:10px}
+body{background-image:var(--bgi,none);background-attachment:fixed;background-size:cover}
+select{font:inherit;padding:7px 10px;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--text)}
+.themebar{margin-top:10px;color:var(--muted);font-size:.9rem}
+#space{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;image-rendering:pixelated;z-index:-1;display:none}
+:root[data-theme="space"] #space{display:block}
+.hidden{display:none}
+@media (max-width:640px){.wrap{grid-template-columns:1fr}.side{position:static;flex-direction:row;order:-1}.side button{flex:1}}
+</style>
+</head>
+<body>
+<canvas id="space"></canvas>
+<header><h1>Colordle</h1><p id="sub">Guess the hidden color by name</p><div class="themebar"><label for="theme">Theme: </label><select id="theme"><option value="earth">Earthy (default)</option><option value="spring">Spring</option><option value="summer">Summer</option><option value="autumn">Autumn</option><option value="winter">Winter</option><option value="wood">Wood</option><option value="fire">Fire</option><option value="aqua">Aquatic</option><option value="space">Pixel space</option></select></div></header>
+<div class="wrap">
+  <div class="main">
+    <div class="swatch" id="swatch">?</div>
+    <div class="inputrow">
+      <input id="inp" type="text" placeholder="Type a color name…" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <div class="sug" id="sug"></div>
+    </div>
+    <div class="msg" id="msg"></div>
+    <div class="mem"><span id="mem"></span><button id="forget">Forget learned colors</button></div>
+    <div class="chal hidden" id="chal">
+      <h3>Challenge your friends</h3>
+      <p>Type any color name from the game. Your friends only see a “?” and have to guess the color’s name.</p>
+      <div class="crow"><div style="position:relative;flex:1;min-width:160px"><input type="text" id="cname" placeholder="Type a color name…" autocomplete="off" spellcheck="false"><div class="sug" id="csug"></div></div><div class="cprev" id="cprev"></div><div class="hidden"><input type="color" id="cpick" value="#8a6f4d"><input type="text" id="chex" value="" maxlength="7"></div></div>
+      <div class="hidden"><input type="file" id="cfile" accept="image/*"></div>
+      <canvas id="cvs" class="hidden"></canvas>
+      <div class="crow"><button class="primary" id="mk">Create challenge link</button></div>
+      <div class="crow hidden" id="clinkrow"><input type="text" id="clink" readonly><button id="cp">Copy link</button></div>
+      <div class="msg" id="cmsg"></div>
+    </div>
+    <ul class="hints" id="hints"></ul>
+    <div class="answer hidden" id="answer"></div>
+    <div id="guesses"></div>
+  </div>
+  <div class="side">
+    <button class="primary" id="rand">Randomize</button>
+    <button id="hint">Hint (0/3)</button>
+    <button id="chbtn">Challenge your friends</button>
+  </div>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/color-name-list/11.25.0/colornames.umd.min.js"></script>
+<script>
+const RAW="Black:000000,White:ffffff,Red:ff0000,Green:008000,Blue:0000ff,Yellow:ffff00,Orange:ffa500,Purple:800080,Pink:ffc0cb,Brown:8b4513,Gray:808080,Silver:c0c0c0,Navy:000080,Teal:008080,Maroon:800000,Olive:808000,Lime:00ff00,Aqua:00ffff,Fuchsia:ff00ff,Cyan:00bcd4,Magenta:ff00ff,Crimson:dc143c,Scarlet:ff2400,Cherry Red:de3163,Barn Red:7c0a02,Burgundy:800020,Wine:722f37,Ruby:e0115f,Coral:ff7f50,Salmon:fa8072,Peach:ffcba4,Apricot:fbceb1,Tangerine:f28500,Pumpkin:ff7518,Rust:b7410e,Burnt Orange:cc5500,Amber:ffbf00,Gold:ffd700,Mustard:ffdb58,Lemon:fff44f,Banana:ffe135,Cream:fffdd0,Ivory:fffff0,Beige:f5f5dc,Tan:d2b48c,Khaki:c3b091,Sand:c2b280,Chocolate:7b3f00,Coffee:6f4e37,Mocha:967969,Chestnut:954535,Cardboard:b5946a,Copper:b87333,Bronze:cd7f32,Sienna:882d17,Mahogany:c04000,Eggshell:f0ead6,Chalk:f5f5f0,Snow:fffafa,Pearl:eae0c8,Charcoal:36454f,Graphite:383428,Slate:708090,Lead:2f353b,Ash:b2beb5,Smoke:738276,Gunmetal:2a3439,Onyx:0f0f0f,Jet Black:0a0a0a,Ink:1b1b2f,Midnight Blue:191970,Cobalt:0047ab,Sapphire:0f52ba,Royal Blue:4169e1,Cool Blue:5b8dd9,Sky Blue:87ceeb,Baby Blue:89cff0,Powder Blue:b0e0e6,Azure:007fff,Denim:1560bd,Cerulean:2a52be,Periwinkle:ccccff,Indigo:4b0082,Violet:8f00ff,Lavender:b57edc,Lilac:c8a2c8,Mauve:e0b0ff,Plum:8e4585,Orchid:da70d6,Amethyst:9966cc,Wisteria:c9a0dc,Amaranth:e52b50,Hot Pink:ff69b4,Rose:ff007f,Blush:de5d83,Raspberry:e30b5c,Bubblegum:ffc1cc,Emerald:50c878,Jade:00a86b,Mint:98ff98,Sage:9caf88,Moss:8a9a5b,Forest Green:228b22,Hunter Green:355e3b,Pine:01796f,Olive Drab:6b8e23,Lime Green:32cd32,Kelly Green:4cbb17,Seafoam:93e9be,Turquoise:40e0d0,Aquamarine:7fffd4,Cyan Blue:00b7eb,Peacock:005f69,Vermilion:e34234,Ecru:c2b280,Taupe:483c32,Fawn:e5aa70,Rosewood:65000b,Brick:cb4154,Terracotta:e2725b,Oxblood:4a0000,Lemon Chiffon:fffacd,Honey:eb9605,Butter:fff9a6,Cinnamon:d2691e,Walnut:5c4033,Espresso:3c2218,Steel Blue:4682b4,Ocean:006994,Lagoon:2b8a9e,Sunflower:ffc512,Cornflower:6495ed,Iris:5a4fcf,Berry:8a2a5b,Blueberry:4f86f7,Grape:6f2da8";
+const toC=(n,h)=>{h=h.replace("#","");const v=parseInt(h,16);return{name:n,hex:"#"+h,r:v>>16,g:(v>>8)&255,b:v&255}};
+let COLORS=RAW.split(",").map(s=>{const[n,h]=s.split(":");return toC(n,h)});
+let FULL=false;
+(function(){let list=null;const ok=a=>Array.isArray(a)&&a.length>1000&&a[0]&&a[0].name&&a[0].hex;
+ for(const k of Object.keys(window)){try{const v=window[k];if(ok(v)){list=v;break}if(v&&typeof v==="object"&&(ok(v.colornames)||ok(v.default))){list=ok(v.colornames)?v.colornames:v.default;break}}catch(e){}}
+ if(list){const seen=new Set();COLORS=[];for(const c of list){const key=c.name.toLowerCase();if(seen.has(key))continue;seen.add(key);COLORS.push(toC(c.name,c.hex))}FULL=true}})();
+const BY=new Map(COLORS.map(c=>[c.name.toLowerCase(),c]));
+const STARTER=RAW.split(",").map(s=>BY.get(s.split(":")[0].toLowerCase())).filter(Boolean);
+const KEY="colordle-known";let known=new Set();
+try{JSON.parse(localStorage.getItem(KEY)||"[]").forEach(n=>{const c=BY.get(String(n).toLowerCase());if(c)known.add(c)})}catch(e){}
+function saveKnown(){try{localStorage.setItem(KEY,JSON.stringify([...known].map(c=>c.name)))}catch(e){}}
+function pool(){return known.size>=10?[...known]:[...new Set([...known,...STARTER])]}
+const $=id=>document.getElementById(id);
+let target,prev=-1,guesses,hints,sel=-1,done;
+
+function pct(a,b){const d=Math.hypot(a.r-b.r,a.g-b.g,a.b-b.b);return Math.max(0,100*Math.pow(1-d/441.67,2))}
+function hsl(c){let r=c.r/255,g=c.g/255,b=c.b/255,mx=Math.max(r,g,b),mn=Math.min(r,g,b),l=(mx+mn)/2,s=0,h=0,d=mx-mn;
+  if(d){s=d/(1-Math.abs(2*l-1));h=mx==r?((g-b)/d)%6:mx==g?(b-r)/d+2:(r-g)/d+4;h=(h*60+360)%360}return{h,s,l}}
+function family(c){const{h,s,l}=hsl(c);
+  if(l>.93)return"white";if(l<.09)return"black";if(s<.12)return"gray";
+  if(h>=15&&h<45&&l<.42)return"brown";
+  if(h<15||h>=345)return l>.7?"pink":"red";if(h<45)return"orange";if(h<66)return"yellow";if(h<90)return"yellow-green";if(h<165)return"green";
+  if(h<200)return"teal or cyan";if(h<255)return"blue";if(h<290)return"purple";return l>.7?"pink":"magenta or pink"}
+function makeHints(c){const{h,s,l}=hsl(c),f=family(c);
+  const warm=(h<66||h>=330)&&s>.12,cool=h>=90&&h<290&&s>.12;
+  const tone=warm?"warm":cool?"cool":"neutral";
+  const light=l>.72?"light":l<.3?"dark":"medium-toned",sat=s>.7?"vivid":s<.3?"muted":"moderately saturated";
+  const words=c.name.split(" ");
+  return[`This color belongs to the ${f} family and feels ${tone}.`,
+    `It is ${light} and ${sat}.`,
+    `The name has ${c.name.replace(/ /g,"").length} letters${words.length>1?" across "+words.length+" words":""} and starts with “${c.name[0].toUpperCase()}”.`]}
+
+function newGame(ch){const P=pool();let i;do{i=Math.floor(Math.random()*P.length)}while(P[i]===target&&P.length>1);
+  target=ch||P[i];guesses=[];hints=0;done=false;
+  $("swatch").style.background="";$("swatch").textContent="?";$("swatch").className="swatch";$("swatch").style.color="";$("guesses").innerHTML="";$("hints").innerHTML="";
+  $("answer").classList.add("hidden");$("msg").textContent="";$("inp").value="";$("inp").disabled=false;
+  $("hint").disabled=false;$("hint").textContent="Hint (0/3)";closeSug();updMem();}
+
+function reveal(won){done=true;$("inp").disabled=true;$("hint").disabled=true;
+  $("swatch").style.background=target.hex;$("swatch").textContent="";$("swatch").className="swatch";$("swatch").style.color="";const a=$("answer");a.classList.remove("hidden");
+  a.innerHTML=`<div class="big" style="background:${target.hex}"></div><div><h3>${won?"You got it: ":""}${target.name}</h3><p>HEX ${target.hex.toUpperCase()} · RGB(${target.r}, ${target.g}, ${target.b})</p></div>`;
+  $("hint").textContent="Answer revealed";$("msg").textContent=won?"Nice! Hit Randomize for another color.":"Hit Randomize to try a new color."}
+
+function render(){const box=$("guesses");box.innerHTML="";
+  [...guesses].sort((a,b)=>b.p-a.p).forEach(g=>{const d=document.createElement("div");d.className="row"+(g.win?" win":"");
+    d.innerHTML=`<div class="sw" style="background:${g.c.hex}"></div><div class="n">${g.c.name}</div><div class="p">${g.p.toFixed(1)}%</div>`;box.appendChild(d)})}
+
+function guess(name){if(done)return;
+  const c=BY.get(name.trim().toLowerCase());
+  if(!c){$("msg").textContent="That color isn’t in the list. Pick one from the suggestions.";return}
+  if(guesses.some(g=>g.c===c)){$("msg").textContent="You already guessed that one.";return}
+  const win=c===(target.ref||target)||!!(target.ref&&c.hex.toLowerCase()===target.hex.toLowerCase());guesses.push({c,p:win?100:Math.min(99.9,pct(c,target)),win});known.add(c);saveKnown();updMem();
+  $("msg").textContent="";$("inp").value="";closeSug();preview(null);render();if(win)reveal(true)}
+
+function closeSug(){$("sug").style.display="none";sel=-1}
+function showSug(){const q=$("inp").value.trim().toLowerCase();if(!q){closeSug();preview(null);return}
+  const m=[];for(const c of COLORS){if(c.name.toLowerCase().startsWith(q)&&!guesses.some(g=>g.c===c)){m.push(c);if(m.length>=8)break}}
+  if(m.length<8)for(const c of COLORS){const n=c.name.toLowerCase();if(!n.startsWith(q)&&n.includes(q)&&!guesses.some(g=>g.c===c)){m.push(c);if(m.length>=8)break}}
+  const s=$("sug");s.innerHTML="";sel=-1;if(!m.length){closeSug();preview(null);return}
+  m.forEach(c=>{const d=document.createElement("div");d.innerHTML=`<span class="dot" style="background:${c.hex}"></span>${c.name}`;
+    d.onmousedown=e=>{e.preventDefault();guess(c.name)};s.appendChild(d)});s.style.display="block";preview(BY.get(q)||m[0])}
+
+$("inp").addEventListener("input",showSug);
+$("inp").addEventListener("blur",closeSug);
+$("inp").addEventListener("keydown",e=>{const items=[...$("sug").children];
+  if(e.key==="ArrowDown"||e.key==="ArrowUp"){e.preventDefault();if(!items.length)return;
+    sel=(sel+(e.key==="ArrowDown"?1:-1)+items.length)%items.length;items.forEach((d,i)=>d.classList.toggle("on",i===sel));preview(BY.get(items[sel].textContent.trim().toLowerCase()))}
+  else if(e.key==="Enter"){e.preventDefault();guess(sel>=0&&items[sel]?items[sel].textContent:$("inp").value)}});
+$("rand").onclick=()=>{clearHash();newGame()};
+$("hint").onclick=()=>{if(done)return;
+  if(hints<3){const h=makeHints(target)[hints];hints++;
+    const li=document.createElement("li");li.innerHTML=`<b>${hints}</b><span>${h}</span>`;$("hints").appendChild(li);
+    $("hint").textContent=hints<3?`Hint (${hints}/3)`:"Reveal answer"}
+  else reveal(false)};
+$("sub").textContent="Guess the hidden color by name · "+COLORS.length.toLocaleString()+" colors"+(FULL?"":" (offline list)");
+function preview(c){if(done)return;const s=$("swatch");
+  if(c){s.style.background=c.hex;s.textContent=c.name;s.style.color=(0.299*c.r+0.587*c.g+0.114*c.b)>150?"#111":"#fff";s.classList.add("pv")}
+  else{s.style.background="";s.textContent="?";s.style.color="";s.classList.remove("pv")}}
+function updMem(){$("mem").textContent=known.size>=10?`Memory: ${known.size} learned colors. Answers come only from these.`:`Memory: ${known.size} learned. Starter colors fill in until you reach 10.`}
+let fg=false;$("forget").onclick=()=>{if(!fg){fg=true;$("forget").textContent="Click again to confirm";setTimeout(()=>{fg=false;$("forget").textContent="Forget learned colors"},3000);return}
+  fg=false;known=new Set();saveKnown();$("forget").textContent="Forget learned colors";updMem()};
+const BASE=location.href.split("#")[0];
+function mkTarget(hex){const v=parseInt(hex,16),r=v>>16,g=(v>>8)&255,b=v&255;let best=null,bd=1e12;
+  for(const c of COLORS){const d=(c.r-r)**2+(c.g-g)**2+(c.b-b)**2;if(d<bd){bd=d;best=c}}
+  return{name:best.name,hex:"#"+hex,r,g,b,ref:best}}
+function fromHash(){const m=/^#c-([0-9a-f]{6})$/i.exec(location.hash);return m?m[1].toLowerCase():null}
+function clearHash(){if(location.hash){try{history.replaceState(null,"",location.pathname+location.search)}catch(e){}}}
+function startChallenge(h){newGame(mkTarget(h));$("msg").textContent="A friend sent you a color challenge! Guess its name."}
+function setHex(h){h=h.replace("#","").toLowerCase();$("cpick").value="#"+h;$("chex").value="#"+h;$("cprev").style.background="#"+h;$("clinkrow").classList.add("hidden")}
+$("chbtn").onclick=()=>$("chal").classList.toggle("hidden");
+$("cpick").oninput=()=>setHex($("cpick").value);
+$("chex").oninput=()=>{const v=$("chex").value.trim().replace("#","").toLowerCase();if(/^[0-9a-f]{6}$/.test(v))setHex(v)};
+$("cfile").onchange=e=>{const f=e.target.files[0];if(!f)return;const fr=new FileReader();
+  fr.onload=()=>{const img=new Image();img.onload=()=>{const cv=$("cvs"),w=Math.min(img.width,360),h=Math.round(img.height*w/img.width);
+    cv.width=w;cv.height=h;cv.getContext("2d").drawImage(img,0,0,w,h);cv.classList.remove("hidden");$("cmsg").textContent="Tap the photo to pick a color."};img.src=fr.result};fr.readAsDataURL(f)};
+$("cvs").onclick=e=>{const cv=$("cvs"),rc=cv.getBoundingClientRect();
+  const x=Math.floor((e.clientX-rc.left)*cv.width/rc.width),y=Math.floor((e.clientY-rc.top)*cv.height/rc.height);
+  try{const d=cv.getContext("2d").getImageData(x,y,1,1).data;setHex([d[0],d[1],d[2]].map(n=>n.toString(16).padStart(2,"0")).join(""))}catch(err){$("cmsg").textContent="Couldn’t read that photo. Try another one."}};
+$("mk").onclick=()=>{const nc=BY.get($("cname").value.trim().toLowerCase());if(nc)setHex(nc.hex);const hx=$("chex").value.trim().replace("#","").toLowerCase();
+  if(!/^[0-9a-f]{6}$/.test(hx)){$("cmsg").textContent="Type a color name and pick it from the list first.";return}
+  $("clink").value=BASE+"#c-"+hx;$("clinkrow").classList.remove("hidden");$("cmsg").textContent="Link ready. Your friends need access to this page to open it."};
+$("cp").onclick=async()=>{const el=$("clink");let ok=false;
+  try{await navigator.clipboard.writeText(el.value);ok=true}catch(e){try{el.select();ok=document.execCommand("copy")}catch(_){}}
+  el.select();$("cmsg").textContent=ok?"Link copied!":"Press Ctrl/Cmd+C to copy the selected link."};
+window.addEventListener("hashchange",()=>{const h=fromHash();if(h)startChallenge(h)});
+function csugShow(){const q=$("cname").value.trim().toLowerCase(),s=$("csug");s.innerHTML="";
+  const ex=BY.get(q);if(ex)setHex(ex.hex);else{$("chex").value="";$("cprev").style.background="";$("clinkrow").classList.add("hidden")}
+  if(!q){s.style.display="none";return}
+  const m=[];for(const c of COLORS){if(c.name.toLowerCase().startsWith(q)){m.push(c);if(m.length>=8)break}}
+  if(m.length<8)for(const c of COLORS){const n=c.name.toLowerCase();if(!n.startsWith(q)&&n.includes(q)){m.push(c);if(m.length>=8)break}}
+  if(!m.length){s.style.display="none";return}
+  m.forEach(c=>{const d=document.createElement("div");d.innerHTML=`<span class="dot" style="background:${c.hex}"></span>${c.name}`;
+    d.onmousedown=e=>{e.preventDefault();$("cname").value=c.name;setHex(c.hex);s.style.display="none"};s.appendChild(d)});s.style.display="block"}
+$("cname").oninput=csugShow;$("cname").onblur=()=>{$("csug").style.display="none"};
+function drawSpace(){const cv=$("space"),W=256,H=144;cv.width=W;cv.height=H;const x=cv.getContext("2d");
+  const px=(a,b,c)=>{x.fillStyle=c;x.fillRect(Math.round(a),Math.round(b),1,1)};
+  x.fillStyle="#05030f";x.fillRect(0,0,W,H);
+  for(let j=0;j<H;j++)for(let i=0;i<W;i++){const n=Math.sin(i*.07)+Math.cos(j*.09)+Math.sin((i+j)*.05);if(n>1.65)px(i,j,"#150b34");else if(n>1.25)px(i,j,"#0b0622")}
+  let s=7;const rnd=()=>(s=(s*16807)%2147483647)/2147483647;
+  for(let k=0;k<280;k++){const a=Math.floor(rnd()*W),b=Math.floor(rnd()*H),r=rnd();px(a,b,r>.92?"#ffffff":r>.6?"#c9d4ff":"#6b6f9e");if(r>.975)[[1,0],[-1,0],[0,1],[0,-1]].forEach(d=>px(a+d[0],b+d[1],"#7f8fff"))}
+  const disc=(cx,cy,R,f)=>{for(let j=-R;j<=R;j++)for(let i=-R;i<=R;i++){const d=Math.hypot(i,j);if(d<=R){const c=f(i,j,d);if(c)px(cx+i,cy+j,c)}}};
+  const ball=(cx,cy,R,b,l,dk)=>disc(cx,cy,R,(i,j)=>{const t=(i+j)/(R*2.2);return t<-.3?l:t>.3?dk:b});
+  disc(36,32,26,(i,j,d)=>d<=7?"#fff6c0":d<=11?"#ffd34d":d<=15?"#ff9a1f":d<=18?(((i+j)&1)?null:"#ff6a00"):d<=22?((i%2==0&&j%2==0)?"#a63a00":null):((i%3==0&&j%3==0)?"#4a1a00":null));
+  const bh=(cx,cy)=>{const ca=Math.cos(-.35),sa=Math.sin(-.35);
+    const ring=f=>{for(let j=-20;j<=20;j++)for(let i=-42;i<=42;i++){const u=i*ca+j*sa,v=-i*sa+j*ca,e=(u/38)**2+(v/8)**2;if(e<1&&e>.15&&((v>0)===f))px(cx+i,cy+j,e<.3?"#fff4c4":e<.55?"#ffc04a":e<.8?"#f0791a":"#9c3a0c")}};
+    ring(false);disc(cx,cy,10,()=>"#000");disc(cx,cy,12,(i,j,d)=>d>10.4?"#ffcf66":null);ring(true)};
+  bh(178,46);
+  const sat=(cx,cy,R)=>{const rg=f=>{for(let j=-6;j<=6;j++)for(let i=-30;i<=30;i++){const e=(i/28)**2+(j/6)**2;if(e<1&&e>.5&&((j>0)===f))px(cx+i,cy+j,e<.75?"#e7d3a8":"#b99a6b")}};
+    rg(false);disc(cx,cy,R,(i,j)=>{const t=(i+j)/(R*2.2),band=(((j+R)/3)|0)%3;return[["#e8bd86","#d9a066","#c68a50"],["#b88a55","#a87642","#946534"]][t>.3?1:0][band]});rg(true)};
+  sat(206,108,13);
+  ball(62,102,9,"#2f6fd6","#7fbaff","#16348a");ball(80,112,3,"#c9c9cf","#eeeeee","#8a8a92");ball(124,22,6,"#c4412b","#ff8a6b","#7a1f14");ball(236,26,4,"#4fbf8a","#9af0c4","#1f7a52")}
+let spaceDone=false;
+function applyTheme(v){document.documentElement.dataset.theme=v;$("theme").value=v;try{localStorage.setItem("colordle-theme",v)}catch(e){}if(v==="space"&&!spaceDone){drawSpace();spaceDone=true}}
+$("theme").onchange=()=>applyTheme($("theme").value);
+{let t="earth";try{t=localStorage.getItem("colordle-theme")||"earth"}catch(e){}applyTheme($("theme").querySelector(`option[value="${t}"]`)?t:"earth")}
+{const h=fromHash();if(h)startChallenge(h);else newGame()}
+</script>
+</body>
+</html>
